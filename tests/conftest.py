@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -62,7 +61,5 @@ def rows_for(db_engine: Engine, library: Library) -> list[MediaFile]:
 
     with session_scope(db_engine) as session:
         return list(
-            session.execute(
-                select(MediaFile).where(MediaFile.library_id == library.id)
-            ).scalars()
+            session.execute(select(MediaFile).where(MediaFile.library_id == library.id)).scalars()
         )

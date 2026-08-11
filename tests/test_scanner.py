@@ -6,9 +6,8 @@ from pathlib import Path
 
 from sqlalchemy import Engine
 
-from pymediafix.jobs.base import Cancellation
-
 from conftest import add_library, rows_for, scan  # type: ignore[import-not-found]
+from pymediafix.jobs.base import Cancellation
 
 
 def test_scan_discovers_all_media(db_engine: Engine, media_root: Path) -> None:

@@ -43,7 +43,12 @@ def test_scan_and_files_list(tmp_path: Path) -> None:
     (shows / "Show" / "Season 01" / "Show.S01E01.mkv").touch()
 
     env = {"PMF_DB": str(tmp_path / "test.db")}
-    assert runner.invoke(app, ["library", "add", "shows", str(shows), "--type", "show"], env=env).exit_code == 0
+    assert (
+        runner.invoke(
+            app, ["library", "add", "shows", str(shows), "--type", "show"], env=env
+        ).exit_code
+        == 0
+    )
 
     scan_result = runner.invoke(app, ["scan", "shows", "--no-progress"], env=env)
     assert scan_result.exit_code == 0, scan_result.output
@@ -87,6 +92,8 @@ def test_library_add_requires_valid_type(tmp_path: Path) -> None:
     media = tmp_path / "media"
     media.mkdir()
     env = {"PMF_DB": str(tmp_path / "test.db")}
-    result = runner.invoke(app, ["library", "add", "bad", str(media), "--type", "documentary"], env=env)
+    result = runner.invoke(
+        app, ["library", "add", "bad", str(media), "--type", "documentary"], env=env
+    )
     assert result.exit_code != 0
     assert "invalid media type" in result.output
