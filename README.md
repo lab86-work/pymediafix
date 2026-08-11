@@ -1,2 +1,135 @@
 # pymediafix
-Video Media Manager
+
+Media library manager for Jellyfin. Scans, organizes and renames large TV show
+and movie collections (tested against multi-terabyte libraries with tens of
+thousands of files).
+
+Everything is a command-line action with live progress, ETA and cancellation.
+The SQLite database is the source of truth: it remembers what was scanned,
+detects renames/removals between runs, and will back the future
+identify/rename/nfo work.
+
+## Status
+
+Phase 1 — **scan & database** — is implemented:
+
+- Register media libraries (`movie` or `show`; a library folder must be one or
+  the other).
+- Fast, incremental filesystem scan with parallel directory walking, stored in
+  SQLite (WAL mode, batched upserts).
+- Rename/removal detection: files that vanish are marked `missing` and kept, so
+  a future step can match old -> new paths.
+- Progress bar with ETA, graceful `Ctrl+C` cancellation (first press cancels,
+  second press aborts), per-file error tolerance that keeps going.
+
+Planned work (identification, renaming, nfo, artwork, mkv tooling) is tracked
+in [TODO.md](TODO.md).
+
+## Requirements
+
+- Python >= 3.12
+- [uv](https://docs.astral.sh/uv/) (dependency and project management)
+
+## Install
+
+```bash
+git clone git@github.com:lab86-work/pymediafix.git
+cd pymediafix
+uv sync --extra dev
+```
+
+The `pymediafix` and `pmf` entry points are installed into the project virtual
+environment.
+
+## Quickstart
+
+```bash
+# Register a folder of movies and a folder of shows
+pmf library add movies /mnt/media/movies --type movie
+pmf library add shows  /mnt/media/shows  --type show
+
+# Scan both (fast: skips unchanged files; parallel walkers)
+pmf scan shows --jobs 8
+pmf refresh shows      # force full re-read ignoring cached size/mtime
+
+# Inspect the database
+pmf library list
+pmf files list --library shows --missing
+pmf files stats
+pmf files list --library shows --json > shows.json
+
+# Ctrl+C during a scan cancels gracefully and keeps partial results
+```
+
+## Commands
+
+| Command                    | Description                                             |
+| -------------------------- | ------------------------------------------------------- |
+| `library add NAME PATH --type movie\|show` | Register a library.                          |
+| `library list`             | List libraries with present/missing file counts.        |
+| `library remove NAME`      | Remove a library and its file records.                  |
+| `scan LIBRARY [--jobs N] [--force] [--no-progress]` | Incremental scan.                    |
+| `refresh [LIBRARY]`        | Force re-read of one or all libraries.                  |
+| `files list [--library N] [--type T] [--status S] [--missing] [--limit N] [--json]` | Query scanned files. |
+| `files stats [--library N]`| Per-library counts and total sizes.                     |
+| `info`                     | Show database/config paths and version.                 |
+| `--version`, `--verbose`   | Global options.                                         |
+
+Run `pmf --help` and `pmf COMMAND --help` for details.
+
+## Configuration
+
+Paths follow the XDG spec and can be overridden with environment variables:
+
+| Variable         | Default                                   |
+| ---------------- | ----------------------------------------- |
+| `PMF_DB`         | `~/.local/share/pymediafix/pymediafix.db` |
+| `PMF_DATA_DIR`   | `~/.local/share/pymediafix`               |
+| `PMF_CONFIG_DIR` | `~/.config/pymediafix`                    |
+
+Error logs for failed items are written to `PMF_DATA_DIR/logs/`.
+
+## Architecture
+
+```
+pmf scan <library>
+    ├─ walk phase    parallel os.scandir trees (workers), skips hidden/system dirs
+    ├─ compare phase (rel_path, size, mtime) vs DB -> new/updated/unchanged
+    └─ sync phase    batched INSERT ... ON CONFLICT DO UPDATE, mark vanished as 'missing'
+```
+
+- `Library` = one root folder, one media type (`movie` | `show`). Files may live
+  in subfolders by show/season, nested arbitrarily, or flat at the root; the
+  relative path is preserved for later identification.
+- `MediaFile` = path, rel_path, parent_dir, size, mtime, status.
+- Scanner design notes:
+  - Incremental: unchanged files (same `rel_path` + `size` + `mtime`) are
+    skipped entirely.
+  - Keep going: unreadable files/dirs are logged (and written to an error log),
+    never fatal.
+  - Parallel: top-level directories are split across `--jobs` threads; the
+    GIL is released during `os.scandir`/`stat`, so this scales on network/NAS
+    storage.
+  - Database: SQLite with WAL, `synchronous=NORMAL`, batched upserts.
+
+## Development
+
+```bash
+uv run pytest            # tests
+uv run ruff check src    # lint
+uv run ruff format src   # format
+uv run mypy              # type checking
+```
+
+`pre-commit` is configured (ruff, mypy, gitleaks, secret detection). Install
+once:
+
+```bash
+uv run pre-commit install
+```
+
+## Related research
+
+Identification and metadata design is informed by the approaches in Medusa
+(pymedusa), Kometa/Plex Meta Manager, CineSync, Shownamer and Media Organizer —
+see [TODO.md](TODO.md) for details.

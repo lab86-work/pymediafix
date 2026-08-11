@@ -1,0 +1,58 @@
+[project]
+name = "pymediafix"
+version = "0.1.0"
+description = "Media library manager for Jellyfin: scan, identify, rename, and enrich large TV show and movie libraries."
+readme = "README.md"
+authors = [
+    { name = "Leandro", email = "lsk@lab86.work" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "typer>=0.15",
+    "rich>=13.9",
+    "sqlalchemy>=2.0.36",
+]
+
+[project.scripts]
+pymediafix = "pymediafix.cli:app"
+pmf = "pymediafix.cli:app"
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.13",
+    "pre-commit>=4.0",
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.uv]
+package = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]
+"src/pymediafix/cli.py" = ["B008"]  # typer requires typer.Option/Argument as defaults
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+files = ["src/pymediafix"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers"
+testpaths = ["tests"]
+filterwarnings = ["error"]
