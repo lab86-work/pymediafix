@@ -41,6 +41,26 @@ uv sync --extra dev
 The `pymediafix` and `pmf` entry points are installed into the project virtual
 environment.
 
+## Run from source
+
+No install needed — the CLI runs straight from the checked-out source folder via
+the project virtual environment:
+
+```bash
+uv run pmf --help            # run without activating the venv
+uv run pmf scan shows        # any pmf command works
+```
+
+Alternatively activate the venv once and use `pmf` directly:
+
+```bash
+source .venv/bin/activate
+pmf --help
+```
+
+All examples below work identically whether run from the source folder or from
+an installed copy.
+
 ## Quickstart
 
 ```bash
@@ -114,12 +134,24 @@ pmf scan <library>
 
 ## Development
 
-```bash
-uv run pytest            # tests
-uv run ruff check src    # lint
-uv run ruff format src   # format
-uv run mypy              # type checking
-```
+A `Makefile` wraps the common commands (regenerate the table below with
+`make readme`):
+
+<!-- make:start -->
+
+| Command | Description |
+| --- | --- |
+| `make help` | Show available targets |
+| `make test` | Run the test suite |
+| `make lint` | Lint with ruff |
+| `make format` | Format code with ruff |
+| `make typecheck` | Type-check with mypy |
+| `make build` | Build the package into dist/ |
+| `make install` | Install project and dev dependencies into the venv |
+| `make readme` | Regenerate the Makefile command table in README.md |
+| `make clean` | Remove build artifacts and caches |
+
+<!-- make:end -->
 
 `pre-commit` is configured (ruff, mypy, gitleaks, secret detection). Install
 once:
