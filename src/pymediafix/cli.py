@@ -30,10 +30,17 @@ from sqlalchemy import Engine, Select, func, select
 from pymediafix import __version__
 from pymediafix.config import config_dir, data_dir, db_path, ensure_dirs
 from pymediafix.db.database import init_db, session_scope
-from pymediafix.db.models import Library, MediaFile, media_type_of
+from pymediafix.db.models import FolderMetadata, Library, MediaFile, MediaStream, media_type_of
 from pymediafix.jobs.base import Cancellation
+from pymediafix.probe.probe import ProbeStats, probe_library
+from pymediafix.probe.recommend import (
+    DEFAULT_PREFERRED_LANGUAGES,
+    change_style,
+    recommend_default_audio,
+)
 from pymediafix.scanner.scan import ScanStats, scan_library
 from pymediafix.utils.logging import CONSOLE, error_log_path, setup_logging, write_error_log
+from pymediafix.utils.tools import find_tool
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, invoke_without_command=True)
 library_app = typer.Typer(help="Manage media libraries (a folder of movies or shows).")
@@ -99,6 +106,11 @@ def _format_duration(seconds: float) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes}:{secs:02d}"
+
+
+def _check(value: str | None) -> str:
+    """Render a check/cross marker for a sidecar path."""
+    return "[green]yes[/]" if value else "[red]no[/]"
 
 
 # --------------------------------------------------------------------------- #
@@ -330,6 +342,98 @@ def refresh(
         _report_scan(stats, lib)
 
 
+@app.command()
+def probe(
+    ctx: typer.Context,
+    library: str | None = typer.Argument(None, help="Library name (all libraries if omitted)."),
+    jobs: int = typer.Option(4, "--jobs", min=1, max=64, help="Parallel ffprobe workers."),
+    force: bool = typer.Option(False, "--force", help="Re-probe files even if already probed."),
+    no_progress: bool = typer.Option(False, "--no-progress", help="Disable the progress bar."),
+) -> None:
+    """Probe containers (audio/video streams) with ffprobe and store the results."""
+    if find_tool("ffprobe") is None:
+        raise typer.BadParameter(
+            "ffprobe is not installed. Install it, e.g. on Ubuntu: `sudo apt install ffmpeg`"
+        )
+    engine = _engine(ctx)
+    if library is not None:
+        names = [library]
+    else:
+        with session_scope(engine) as session:
+            names = list(session.execute(select(Library.name).order_by(Library.name)).scalars())
+        if not names:
+            CONSOLE.print("[yellow]No libraries registered.[/]")
+            raise typer.Exit()
+    for name in names:
+        lib = _get_library(engine, name)
+        cancel = Cancellation()
+        _install_cancel_handler(cancel)
+        try:
+            stats = _run_probe(
+                engine, lib, jobs=jobs, force=force, no_progress=no_progress, cancel=cancel
+            )
+        finally:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+        _report_probe(stats, lib)
+
+
+def _run_probe(
+    engine: Engine,
+    library: Library,
+    *,
+    jobs: int,
+    force: bool,
+    no_progress: bool,
+    cancel: Cancellation,
+) -> ProbeStats:
+    if no_progress:
+        return probe_library(engine, library, jobs=jobs, force=force, cancel=cancel)
+
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(bar_width=28),
+        TaskProgressColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        console=CONSOLE,
+    )
+    task = progress.add_task("Probing streams...", total=None)
+
+    def on_progress(_done: int, completed: int, total: int) -> None:
+        progress.update(task, completed=completed, total=total)
+
+    with progress:
+        _install_cancel_handler(cancel)
+        try:
+            return probe_library(
+                engine, library, jobs=jobs, force=force, cancel=cancel, on_progress=on_progress
+            )
+        finally:
+            progress.stop_task(task)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
+def _report_probe(stats: ProbeStats, library: Library) -> None:
+    if stats.cancelled:
+        CONSOLE.print(
+            f"[yellow]Probe cancelled[/] after {_format_duration(stats.duration)}: "
+            f"[bold]{stats.probed}[/] probed, {stats.errors} errors"
+        )
+    else:
+        CONSOLE.print(
+            f"[green]Probe complete[/] in {_format_duration(stats.duration)}: "
+            f"[bold]{stats.total}[/] files | "
+            f"probed {stats.probed}, skipped {stats.skipped}, "
+            f"{stats.errors} errors"
+        )
+    if stats.errors:
+        log_path = error_log_path(library.name)
+        write_error_log(log_path, stats.errors_details)
+        CONSOLE.print(f"[red]{stats.errors} errors[/] logged to {log_path}")
+
+
 # --------------------------------------------------------------------------- #
 # Files
 # --------------------------------------------------------------------------- #
@@ -352,6 +456,9 @@ def files_list(
     missing: bool = typer.Option(
         False, "--missing", help="Only show files that are no longer on disk."
     ),
+    non_standard: bool = typer.Option(
+        False, "--non-standard", help="Only show files not at the canonical location."
+    ),
     status: str | None = typer.Option(None, "--status", help="Filter by status: present|missing."),
     limit: int = typer.Option(100, "--limit", min=0, help="Max rows (0 = unlimited)."),
     as_json: bool = typer.Option(False, "--json", help="Output JSON to stdout."),
@@ -363,6 +470,8 @@ def files_list(
         stmt = stmt.where(MediaFile.status == "missing")
     elif status is not None:
         stmt = stmt.where(MediaFile.status == status)
+    if non_standard:
+        stmt = stmt.where(MediaFile.layout_status == "non-standard")
     if limit:
         stmt = stmt.limit(limit)
     with session_scope(engine) as session:
@@ -378,21 +487,27 @@ def files_list(
                 "status": mf.status,
                 "mtime": mf.mtime,
                 "extension": mf.extension,
+                "nfo_path": mf.nfo_path,
+                "image_path": mf.image_path,
+                "layout_status": mf.layout_status,
             }
             for mf, lib_name in rows
         ]
         print(json.dumps(payload, indent=2))
         return
 
-    table = Table("Library", "Status", "Size", "Modified", "Relative path")
+    table = Table("Library", "Status", "Layout", "Size", "NFO", "IMG", "Relative path")
     for mf, lib_name in rows:
         table.add_row(
             lib_name,
             mf.status,
+            mf.layout_status,
             _format_size(mf.size),
-            _fmt_time(mf.mtime),
+            _check(mf.nfo_path),
+            _check(mf.image_path),
             mf.rel_path,
         )
+    table.columns[-1].overflow = "fold"
     CONSOLE.print(table)
     CONSOLE.print(f"[dim]{len(rows)} row(s)[/]")
 
@@ -448,6 +563,154 @@ def files_stats(
             _format_size(entry.size),
         )
     CONSOLE.print(table)
+
+
+# --------------------------------------------------------------------------- #
+# Verify
+# --------------------------------------------------------------------------- #
+
+
+@app.command()
+def verify(
+    ctx: typer.Context,
+    library: str | None = typer.Option(None, "--library", help="Library name (all if omitted)."),
+    language: str | None = typer.Option(
+        None,
+        "--language",
+        help="Preferred audio languages in order, comma-separated, "
+        "e.g. 'spa-ES,spa-419,spa,eng'. Defaults to the built-in list.",
+    ),
+) -> None:
+    """Check layout, nfo and artwork coverage; report problems."""
+    engine = _engine(ctx)
+    preferred = _parse_languages(language)
+    stmt = select(Library).order_by(Library.name)
+    if library is not None:
+        stmt = stmt.where(Library.name == library)
+    with session_scope(engine) as session:
+        libraries = list(session.execute(stmt).scalars())
+    if not libraries:
+        CONSOLE.print("[yellow]No libraries registered.[/]")
+        raise typer.Exit()
+
+    for lib in libraries:
+        _verify_library(engine, lib, preferred)
+
+
+def _parse_languages(language: str | None) -> tuple[str, ...]:
+    if language is None:
+        return DEFAULT_PREFERRED_LANGUAGES
+    langs = tuple(lang.strip() for lang in language.split(",") if lang.strip())
+    if not langs:
+        return DEFAULT_PREFERRED_LANGUAGES
+    return langs
+
+
+def _verify_library(engine: Engine, lib: Library, preferred: tuple[str, ...]) -> None:
+    CONSOLE.print(f"[bold]{lib.name}:[/] ({lib.media_type})")
+    with session_scope(engine) as session:
+        files = list(
+            session.execute(
+                select(MediaFile).where(
+                    MediaFile.library_id == lib.id, MediaFile.status == "present"
+                )
+            ).scalars()
+        )
+        bad_layout = [f for f in files if f.layout_status == "non-standard"]
+        no_nfo = list(
+            session.execute(
+                select(MediaFile).where(
+                    MediaFile.library_id == lib.id,
+                    MediaFile.status == "present",
+                    MediaFile.nfo_path.is_(None),
+                )
+            ).scalars()
+        )
+        no_image = list(
+            session.execute(
+                select(MediaFile).where(
+                    MediaFile.library_id == lib.id,
+                    MediaFile.status == "present",
+                    MediaFile.image_path.is_(None),
+                )
+            ).scalars()
+        )
+        folders = session.execute(
+            select(FolderMetadata).where(
+                FolderMetadata.library_id == lib.id, FolderMetadata.status == "present"
+            )
+        ).scalars()
+        folder_no_nfo = [fm for fm in folders if fm.nfo_path is None]
+        folder_no_image = [fm for fm in folders if fm.image_path is None]
+
+        stream_rows = session.execute(
+            select(MediaStream)
+            .join(MediaFile, MediaStream.media_file_id == MediaFile.id)
+            .where(
+                MediaFile.library_id == lib.id,
+                MediaFile.status == "present",
+                MediaFile.last_probed_at.is_not(None),
+            )
+        ).scalars()
+        streams_by_file: dict[int, list[MediaStream]] = {}
+        for stream in stream_rows:
+            streams_by_file.setdefault(stream.media_file_id, []).append(stream)
+
+        audio_issues: list[tuple[MediaFile, MediaStream | None, MediaStream | None, str]] = []
+        for mf in files:
+            streams = streams_by_file.get(mf.id, [])
+            recommendation = recommend_default_audio(streams, preferred)
+            if recommendation.needs_change:
+                style = change_style(mf.extension)
+                audio_issues.append(
+                    (mf, recommendation.current_default, recommendation.recommended, style)
+                )
+
+    if bad_layout:
+        CONSOLE.print(
+            f"  [red]{len(bad_layout)} files[/] not at RootFolder/ShowName/Season/<file>:"
+        )
+        for f in bad_layout:
+            CONSOLE.print(f"    {f.rel_path}")
+    if no_nfo:
+        CONSOLE.print(f"  [red]{len(no_nfo)} videos[/] missing an .nfo sidecar")
+    if no_image:
+        CONSOLE.print(f"  [red]{len(no_image)} videos[/] missing an image sidecar")
+    if folder_no_nfo:
+        CONSOLE.print(f"  [red]{len(folder_no_nfo)} show/season folders[/] missing an .nfo")
+        for fm in folder_no_nfo:
+            CONSOLE.print(f"    {fm.level} {fm.rel_path}")
+    if folder_no_image:
+        CONSOLE.print(f"  [red]{len(folder_no_image)} show/season folders[/] missing artwork")
+        for fm in folder_no_image:
+            CONSOLE.print(f"    {fm.level} {fm.rel_path}")
+    if audio_issues:
+        CONSOLE.print(
+            f"  [yellow]{len(audio_issues)} files[/] with a non-ideal default audio track:"
+        )
+        for mf, current, recommended, style in audio_issues:
+            cur = _stream_label(current) if current else "none"
+            rec = _stream_label(recommended) if recommended else "none"
+            method = {
+                "in-place": "in-place (fast)",
+                "remux": "remux (slow, needs --allow-remux)",
+                "none": "not changeable",
+            }[style]
+            CONSOLE.print(f"    {mf.rel_path}: default {cur} -> {rec} ({method})")
+    if not (bad_layout or no_nfo or no_image or folder_no_nfo or folder_no_image or audio_issues):
+        CONSOLE.print("  [green]All good.[/]")
+
+
+def _stream_label(stream: MediaStream) -> str:
+    parts = []
+    if stream.language:
+        parts.append(stream.language)
+    if stream.stream_type == "audio":
+        layout = stream.channel_layout or f"{stream.channels}ch"
+        parts.append(f"{stream.codec or '?'}/{layout}")
+    else:
+        parts.append(stream.codec or "?")
+    return "#" + "/".join(parts)
 
 
 # --------------------------------------------------------------------------- #

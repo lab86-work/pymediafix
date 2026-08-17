@@ -29,6 +29,11 @@ in [TODO.md](TODO.md).
 
 - Python >= 3.12
 - [uv](https://docs.astral.sh/uv/) (dependency and project management)
+- [ffmpeg](https://ffmpeg.org/) (`ffprobe`) — required only by `pmf probe`
+  (`sudo apt install ffmpeg` on Ubuntu). Missing tools are detected at runtime
+  with an install hint.
+- [mkvtoolnix](https://mkvtoolnix.download/) (`mkvpropedit`) — required by the
+  future `set-default` command for in-place MKV edits.
 
 ## Install
 
@@ -61,6 +66,27 @@ pmf --help
 All examples below work identically whether run from the source folder or from
 an installed copy.
 
+## Run on a remote server
+
+Build the wheel and run `pmf` on another machine over SSH with `remote.sh`
+(reads `DEPLOY_*` variables from `.env`, see `.env.sample`):
+
+```bash
+cp .env.sample .env        # fill in DEPLOY_HOST, DEPLOY_USER, ...
+./remote.sh --build -- scan shows
+```
+
+Everything after `--` is passed to `pmf` on the server. After deploying, the
+wheel is installed in the server venv, so you can SSH in and run it directly:
+
+```bash
+ssh nas.lan
+/home/lsk/pymediafix/venv/bin/pmf help
+```
+
+Re-deploy only when the code changes; other `pmf` commands run straight on the
+server.
+
 ## Quickstart
 
 ```bash
@@ -78,6 +104,13 @@ pmf files list --library shows --missing
 pmf files stats
 pmf files list --library shows --json > shows.json
 
+# Probe containers (audio/video streams) — skips already-probed files
+pmf probe shows --jobs 8
+pmf probe shows --force     # re-probe everything
+
+# Check layout, nfo/artwork and default-audio track health
+pmf verify shows
+
 # Ctrl+C during a scan cancels gracefully and keeps partial results
 ```
 
@@ -90,8 +123,10 @@ pmf files list --library shows --json > shows.json
 | `library remove NAME`      | Remove a library and its file records.                  |
 | `scan LIBRARY [--jobs N] [--force] [--no-progress]` | Incremental scan.                    |
 | `refresh [LIBRARY]`        | Force re-read of one or all libraries.                  |
-| `files list [--library N] [--type T] [--status S] [--missing] [--limit N] [--json]` | Query scanned files. |
+| `probe [LIBRARY] [--jobs N] [--force] [--no-progress]` | Probe containers with ffprobe.     |
+| `files list [--library N] [--type T] [--status S] [--missing] [--non-standard] [--limit N] [--json]` | Query scanned files. |
 | `files stats [--library N]`| Per-library counts and total sizes.                     |
+| `verify [--library N] [--language LIST]` | Report layout, nfo, artwork and default-audio problems. |
 | `info`                     | Show database/config paths and version.                 |
 | `--version`, `--verbose`   | Global options.                                         |
 
@@ -121,10 +156,38 @@ pmf scan <library>
 - `Library` = one root folder, one media type (`movie` | `show`). Files may live
   in subfolders by show/season, nested arbitrarily, or flat at the root; the
   relative path is preserved for later identification.
-- `MediaFile` = path, rel_path, parent_dir, size, mtime, status.
+- `MediaFile` = path, rel_path, parent_dir, size, mtime, status, plus the
+  Jellyfin-style sidecar columns (`nfo_path`, `image_path`) and a
+  `layout_status` flag (`standard` when a show episode sits at
+  `RootFolder/ShowName/SeasonXX/<file>`, or a movie sits flat at the root).
+- `FolderMetadata` = per show/season folder rows tracking `tvshow.nfo`/
+  `season.nfo`, `poster` and `fanart` artwork.
+- `MediaStream` = one row per container stream probed by `ffprobe`: index,
+  type, codec, language, audio channels/layout/sample rate, video
+  width/height, and the `default`/`forced` dispositions. `pmf probe` reads only
+  the container header/index (capped with `-analyzeduration`/`-probesize`), so
+  it never reads whole files; unchanged files are skipped via
+  `last_probed_at` + `size`/`mtime`.
+- Default-audio rule (language-first): `pmf verify` flags a file when its
+  current default audio track isn't the preferred language track with the most
+  channels. The default preference list is
+  `spa-ES, spa-419, spa, eng` — European Spanish first, then Latin American,
+  then any Spanish, then English. Override with
+  `pmf verify --language "spa-419,spa-ES,spa,eng"`. If **no** audio track
+  matches a preferred language (e.g. only `zxx`/`und` tracks), nothing is
+  recommended and the file is left as-is.
+  Language matching normalises tags across formats (`spa`/`es`, `spa-ES`,
+  `es-419`, `spa-Latn-ES`...): a region entry matches that exact region, a
+  regionless `spa` matches any Spanish variant, and a regionless track is
+  assumed to be the earliest listed region. The change method is reported per
+  container: MKV = in-place (`mkvpropedit`), MP4/M4V/MOV = remux (needs an
+  explicit flag), others = not changeable.
 - Scanner design notes:
-  - Incremental: unchanged files (same `rel_path` + `size` + `mtime`) are
-    skipped entirely.
+  - Incremental: unchanged files (same `rel_path` + `size` + `mtime` +
+    sidecars) are skipped entirely.
+  - Metadata: `.nfo`/image files sharing a video's basename are attached to it;
+    folder-level `tvshow.nfo`, `poster.*`, `fanart.*` (shows) and `season.nfo`,
+    `poster.*` (season folders) populate `FolderMetadata`.
   - Keep going: unreadable files/dirs are logged (and written to an error log),
     never fatal.
   - Parallel: top-level directories are split across `--jobs` threads; the

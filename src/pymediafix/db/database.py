@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -22,6 +22,28 @@ def _set_pragmas(dbapi_connection, _connection_record) -> None:  # type: ignore[
     cursor.close()
 
 
+def _migrate(engine: Engine) -> None:
+    """Add columns that were introduced after the initial schema (idempotent)."""
+    inspector = inspect(engine)
+    media_columns = {col["name"] for col in inspector.get_columns("media_files")}
+    for column, ddl in {
+        "nfo_path": "TEXT",
+        "image_path": "TEXT",
+        "layout_status": "VARCHAR(16) NOT NULL DEFAULT 'standard'",
+        "last_probed_at": "DATETIME",
+    }.items():
+        if column not in media_columns:
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE media_files ADD COLUMN {column} {ddl}"))
+    if "layout_status" not in media_columns:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE media_files SET layout_status = 'standard' WHERE layout_status IS NULL"
+                )
+            )
+
+
 def create_engine_for(path: Path) -> Engine:
     """Create a SQLAlchemy engine tuned for fast local bulk reads/writes."""
     engine = create_engine(
@@ -35,10 +57,11 @@ def create_engine_for(path: Path) -> Engine:
 
 
 def init_db(path: Path) -> Engine:
-    """Create the engine and the schema (idempotent)."""
+    """Create the engine and the schema (idempotent), running migrations."""
     path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_engine_for(path)
     Base.metadata.create_all(engine)
+    _migrate(engine)
     return engine
 
 

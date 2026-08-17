@@ -56,7 +56,13 @@ def test_scan_and_files_list(tmp_path: Path) -> None:
 
     list_result = runner.invoke(app, ["files", "list", "--library", "shows"], env=env)
     assert list_result.exit_code == 0
-    assert "Show/Season 01/Show.S01E01.mkv" in list_result.output
+    assert "Layout" in list_result.output
+
+    json_result = runner.invoke(app, ["files", "list", "--library", "shows", "--json"], env=env)
+    assert json_result.exit_code == 0
+    payload = json.loads(json_result.output)
+    assert payload[0]["rel_path"] == "Show/Season 01/Show.S01E01.mkv"
+    assert payload[0]["layout_status"] == "standard"
 
     stats_result = runner.invoke(app, ["files", "stats"], env=env)
     assert stats_result.exit_code == 0
